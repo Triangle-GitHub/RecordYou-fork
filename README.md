@@ -25,6 +25,7 @@ Upstream is feature-complete but unmaintained — and long lossless WAV recordin
 - While recording, the app keeps writing a **valid WAV** (placeholder header, length fields re-sealed every few seconds), so an interrupted file is still a playable WAV, not a hidden raw dump.
 - After a crash or a force-stop, the next time you open the app it offers to recover the interrupted recording — **Save / Delete / Ignore**, no timeout, no blocking dialog, and recording stays usable meanwhile.
 - Files saved later are named after the moment the recording **started**, so the name always matches the audio.
+- **Every byte on disk is declared**: the container is sealed from the file's own size — never from a counter that can lag behind — and the file is verified before it is handed over as finished. A recording that would exceed what a WAV can declare (≈4 GiB, 6.76 h at 44.1 kHz stereo) continues in a second file (`…_2.wav`) instead of wrapping its header.
 
 ### ⚡ Stopping is instant, saving never blocks you
 - Save = seal the header + move the file. On the app's own storage that's an atomic rename (instant); on a user-picked SAF folder it's a buffered background copy.
@@ -72,7 +73,8 @@ Releases are built and signed by CI from the tagged source. F-Droid is **not** a
 |---|---|
 | Hide from recents | Uses the platform's `setExcludeFromRecents`, which has no public setter. Applied reflectively and **silently ignored where unavailable**. |
 | Keep recording when swiped away | A foreground service survives the swipe, but aggressive OEM task killers (EMUI, MIUI, …) may still stop it. Battery-optimisation exemptions help. |
-| Crash recovery | Recovers everything written to disk. The last few seconds may be missing if the process died between two header seals. |
+| Crash recovery | Recovers every byte that reached disk and re-seals the container when it is saved, so nothing stays hidden from players. Audio that was never flushed before the process died (well under a second) is gone, as with any recorder. |
+| Recordings longer than ~6.8 h | A WAV can only declare ~4 GiB of PCM. The recorder continues seamlessly in `…_2.wav` (then `_3`, …) instead of producing a truncated header. |
 | `pending_*` files | Interrupted recordings live in `…/tmp/` until you save or delete them from the recovery banner. |
 
 <!-- ---------- Feedback ---------- -->

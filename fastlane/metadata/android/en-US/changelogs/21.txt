@@ -1,0 +1,6 @@
+Fixes for lossless WAV recordings.
+
+• Crash-recovered recordings are re-sealed before they are saved, so no part of them stays hidden from players
+• The recording writer seals its own file when it stops; a file that cannot be vouched for stays in the recovery list instead of being published as finished
+• Very long lossless recordings (beyond ~6.8 h) continue in a second file instead of ending up with a broken header
+• Header repair only touches files this app wrote, so imported WAVs with extra chunks are never rewritten

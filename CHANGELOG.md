@@ -3,6 +3,44 @@
 All notable changes to this fork are documented here. Versions before 9.0 come from the
 upstream [Record You](https://github.com/you-apps/RecordYou) project (last upstream release: 8.0).
 
+## 9.0.1 — WAV containers that can prove their own length (versionCode 21)
+
+### Fixed
+- **Crash-recovered recordings are sealed before they are published.** Recovery moved the
+  `pending_*` file as-is, so the container kept the header of the last periodic seal and up to 64
+  read buffers (~2.6 s at 44.1 kHz stereo) of audio stayed invisible to strict readers until the
+  next app start re-sealed them. Recovery now seals from the file's own byte length and verifies
+  the result before the file leaves `tmp/`.
+- **The writer owns the final seal.** Stop used to patch the header after a *bounded* join; a
+  writer that outlived the timeout could still append afterwards, and through the rename those
+  buffered bytes landed in the published file. The writer thread now seals and closes its own file
+  and releases a latch; the save waits for it and, if it is wedged, leaves the file in `tmp/` for
+  the recovery scan instead of publishing a container it cannot vouch for.
+- **Nothing is published before it is verified.** `WavFinalizer.publish()` seals, then checks
+  `fileSize == dataOffset + dataSize` and `riffSize == fileSize - 8`, and verifies the file once
+  more under its final name (a SAF copy can end short). A container that fails the seal and the
+  re-seal is kept and reported, never silently handed over as a finished recording.
+- **Long recordings no longer wrap the 32-bit length fields.** A WAV can declare ~4 GiB of PCM;
+  at 44.1 kHz stereo that is 6.76 h. The recorder rolls over into a new file shortly before the
+  limit (`…_2.wav`, `…_3.wav`, …) instead of writing a header whose length wraps to a tiny (or
+  even zero) value, which strict readers read as a truncated recording.
+- `repairBrokenWavs` no longer writes length fields at assumed offsets: it walks the chunk list and
+  only re-seals files with the canonical 44-byte layout, so a foreign WAV with extra chunks
+  (LIST/bext/…) is left alone instead of being corrupted.
+
+### Changed
+- `PcmConverter` lost its `audioLength = 0` default: writing a placeholder header is now an
+  explicit `writePlaceholder()`, so a "forgot to pass the length" call cannot silently produce a
+  zero-length container.
+- Header inspection and repair share one code path: `sealFromSize()` is the only seal API and
+  always derives the length from the file, never from a counter and never from
+  `InputStream.available()`.
+
+### Tests
+- New JVM unit tests (`WavContainerTest`) pin the container contract: canonical placeholder,
+  seal-from-size, the reported defect shape (a seal lagging exactly one 7168 B read buffer must be
+  detected and repairable), short copies (declared > actual), and the 32-bit segment limit.
+
 ## 9.0 — first RecordYou-pro release (versionCode 20)
 
 ### Never lose a recording

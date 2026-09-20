@@ -24,13 +24,19 @@ android {
         applicationId = "com.recordyou.pro"
         minSdk = 21
         targetSdk = 34
-        versionCode = 20
-        versionName = "9.0"
+        versionCode = 21
+        versionName = "9.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
         }
+    }
+
+    testOptions {
+        // The WAV container helpers touch android.util.Log on error paths only; plain JVM
+        // unit tests must not die on "not mocked".
+        unitTests.isReturnDefaultValues = true
     }
 
     signingConfigs {
