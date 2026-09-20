@@ -8,14 +8,18 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 
-
 /**
  * Moves finished / interrupted WAV recordings from the app's private temp area into the
  * user-selected output directory, and locates interrupted recordings after a crash.
  *
- * Pending files are kept as valid WAV containers (placeholder header + periodically
- * patched lengths), so finalizing is a plain file move - or a buffered copy when the
- * destination lives behind a DocumentsProvider that cannot be renamed into.
+ * Pending files are kept as valid WAV containers (placeholder header + periodic seals), so
+ * finalizing is a plain file move - or a buffered copy when the destination lives behind a
+ * DocumentsProvider that cannot be renamed into.
+ *
+ * Every container is sealed from the file's byte length and verified *before* it is published
+ * ([publish]); a file that cannot be vouched for is left in tmp for the recovery scan instead
+ * of being moved into the library. Containers already in the library that no longer match
+ * their own size (e.g. written by an older build) are re-sealed by [repairBrokenWavs].
  */
 object WavFinalizer {
     private const val TAG = "WavFinalizer"
@@ -28,6 +32,15 @@ object WavFinalizer {
         val sizeMb: Double
             get() = sizeBytes / 1024.0 / 1024.0
     }
+
+    /** Outcome of publishing one recording. [published] is null when nothing was moved. */
+    data class PublishResult(val published: DocumentFile?, val check: PcmConverter.Check?) {
+        val ok: Boolean get() = published != null
+    }
+
+    /** Recording start time encoded in a pending file name, or null for a foreign name. */
+    fun startedAt(pending: File): Long? =
+        pending.name.removePrefix(PENDING_PREFIX).removeSuffix(".wav").toLongOrNull()
 
     /** Directory holding pending recordings for the current output location. */
     fun pendingDir(context: Context): File {
@@ -70,17 +83,72 @@ object WavFinalizer {
     }
 
     /**
+     * Seals the container from the file's own byte length, verifies it, moves it into the
+     * output directory and verifies it once more under its final name.
+     *
+     * Refuses to publish when the container cannot be sealed or does not account for every
+     * byte on disk: such a file would silently lose its tail in every strict reader, so it is
+     * left in tmp for the recovery scan (and the next start's repair pass) instead.
+     */
+    fun publish(
+        context: Context,
+        pending: File,
+        recovered: Boolean = false,
+        suffix: String = "",
+        timestampMs: Long? = null
+    ): PublishResult {
+        val check = PcmConverter.sealFromSize(pending)
+        if (check == null || !check.ok) {
+            Log.e(TAG, "Refusing to publish ${pending.name}: ${check?.describe() ?: "cannot be sealed"}")
+            return PublishResult(null, check)
+        }
+
+        val dest = finalizeToOutput(context, pending, recovered, suffix, timestampMs)
+            ?: return PublishResult(null, check)
+
+        // Verify what actually landed under the destination name: a copy through a
+        // DocumentsProvider can end short, and a rename keeps whatever the header said.
+        val landed = inspect(context, dest)
+        if (landed == null) {
+            Log.w(TAG, "Published ${dest.name} without verification (cannot read it back)")
+            return PublishResult(dest, check)
+        }
+        if (landed.ok) return PublishResult(dest, landed)
+
+        Log.w(TAG, "Published ${dest.name} is inconsistent (${landed.describe()}), re-sealing")
+        seal(context, dest)
+        val resealed = inspect(context, dest)
+        if (resealed != null && resealed.ok) return PublishResult(dest, resealed)
+
+        // Never delete the user's audio, but do not claim success either.
+        Log.e(TAG, "Could not verify ${dest.name}: ${resealed?.describe() ?: "unreadable"} - file kept")
+        return PublishResult(dest, resealed ?: landed)
+    }
+
+    /**
      * Moves a pending WAV into the output directory. Uses an atomic rename when the
      * destination is a real path the app owns, otherwise falls back to a buffered copy.
      * Returns the destination document, or null on failure.
      */
-    fun finalizeToOutput(context: Context, pending: File, recovered: Boolean = false): DocumentFile? {
+    fun finalizeToOutput(
+        context: Context,
+        pending: File,
+        recovered: Boolean = false,
+        suffix: String = "",
+        timestampMs: Long? = null
+    ): DocumentFile? {
         val repo = (context.applicationContext as App).fileRepository
         val outputDir = repo.getOutputDir()
         // Name the file after the moment the recording started (encoded in the pending name).
-        val startedAt = pending.name.removePrefix(PENDING_PREFIX).removeSuffix(".wav").toLongOrNull()
-        val dest = repo.getUniqueOutputFile("wav", if (recovered) RECOVERED_PREFIX else "", startedAt)
-            ?: return null
+        // [timestampMs] overrides it for rolled-over segments, which are named after the start
+        // of the recording they belong to plus their segment suffix.
+        val startMs = timestampMs ?: startedAt(pending)
+        val dest = repo.getUniqueOutputFile(
+            "wav",
+            if (recovered) RECOVERED_PREFIX else "",
+            startMs,
+            suffix
+        ) ?: return null
 
         return try {
             if (outputDir.uri.scheme == "file" && outputDir.uri.path != null) {
@@ -113,15 +181,19 @@ object WavFinalizer {
     }
 
     /**
-     * Repairs WAV files in the output directories whose length fields no longer match
-     * the actual file size (e.g. a save that was interrupted mid-copy). Cheap and safe:
-     * untouched files already carry the correct lengths and are left alone.
+     * Re-seals WAV files in the output directories whose length fields no longer match the
+     * actual file size (e.g. a save that was interrupted mid-copy, or a recording published by
+     * an older build with a stale header). Cheap and safe: files that already account for
+     * every byte are left untouched, and containers whose header is not the canonical 44-byte
+     * layout (a foreign WAV with extra chunks) are never rewritten by offset.
      */
     private val repairedOnce = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun repairBrokenWavs(context: Context) {
         if (!repairedOnce.compareAndSet(false, true)) return
         val repo = (context.applicationContext as App).fileRepository
+        var repaired = 0
+        var skipped = 0
         repo.getOutputDirs().forEach { dir ->
             dir.listFiles()
                 .filter { it.isFile && it.name?.endsWith(".wav") == true }
@@ -129,21 +201,55 @@ object WavFinalizer {
                     if (wav.length() < PcmConverter.HEADER_SIZE) {
                         return@file
                     }
-                    val actual = wav.length() - PcmConverter.HEADER_SIZE
-                    try {
-                        context.contentResolver.openFileDescriptor(wav.uri, "r")?.use { pfd ->
-                            val declared = PcmConverter.readDataSize(pfd.fileDescriptor)
-                            if (declared != actual) {
-                                context.contentResolver.openFileDescriptor(wav.uri, "rw")?.use { rw ->
-                                    PcmConverter.patchLengths(rw.fileDescriptor, actual)
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Skipped repairing ${wav.name}: ${e.message}")
+                    val before = inspect(context, wav)
+                    if (before == null) {
+                        skipped++
+                        return@file
                     }
+                    if (before.ok) {
+                        return@file
+                    }
+                    if (!before.canonical) {
+                        skipped++
+                        Log.w(TAG, "Skipped foreign WAV layout: ${wav.name} (${before.describe()})")
+                        return@file
+                    }
+                    if (seal(context, wav)) {
+                        val after = inspect(context, wav)
+                        if (after != null && after.ok) {
+                            repaired++
+                            Log.i(TAG, "Repaired ${wav.name}: was ${before.describe()}")
+                            return@file
+                        }
+                    }
+                    skipped++
+                    Log.w(TAG, "Could not repair ${wav.name}: ${before.describe()}")
                 }
+        }
+        if (repaired > 0 || skipped > 0) {
+            Log.i(TAG, "repairBrokenWavs: repaired=$repaired skipped=$skipped")
         }
     }
 
+    private fun seal(context: Context, document: DocumentFile): Boolean {
+        return try {
+            context.contentResolver.openFileDescriptor(document.uri, "rw")?.use { pfd ->
+                PcmConverter.sealFromSize(pfd.fileDescriptor)
+            } ?: false
+        } catch (e: Exception) {
+            Log.w(TAG, "Skipped sealing ${document.name}: ${e.message}")
+            false
+        }
+    }
+
+    private fun inspect(context: Context, document: DocumentFile): PcmConverter.Check? {
+        return try {
+            context.contentResolver.openFileDescriptor(document.uri, "r")?.use { pfd ->
+                PcmConverter.inspect(pfd.fileDescriptor)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Skipped reading ${document.name}: ${e.message}")
+            null
+        }
+    }
 }

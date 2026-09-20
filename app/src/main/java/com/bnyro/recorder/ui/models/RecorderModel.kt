@@ -219,7 +219,13 @@ class RecorderModel : ViewModel() {
         pendingRecordings = WavFinalizer.findPending(context, excludePath)
     }
 
-    /** Moves the interrupted recordings into the output directory. */
+    /**
+     * Moves the interrupted recordings into the output directory.
+     *
+     * [WavFinalizer.publish] seals each container from its own byte length first: a recovered
+     * recording only carries the header of the last periodic seal, so publishing it as-is
+     * would hide up to `CHUNKS_PER_PATCH` buffers (~2.6 s) of audio from strict readers.
+     */
     fun savePendingRecordings(context: Context) {
         val pending = pendingRecordings.toList()
         val appContext = context.applicationContext
@@ -228,10 +234,10 @@ class RecorderModel : ViewModel() {
             var saved = 0
             withContext(Dispatchers.IO) {
                 pending.forEach {
-                    val ok = runCatching {
-                        WavFinalizer.finalizeToOutput(appContext, it.file, recovered = true)
+                    val result = runCatching {
+                        WavFinalizer.publish(appContext, it.file, recovered = true)
                     }.getOrNull()
-                    if (ok != null) saved++
+                    if (result?.ok == true) saved++
                 }
             }
             pendingRecordings = emptyList()

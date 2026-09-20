@@ -19,7 +19,12 @@ interface FileRepository {
     suspend fun deleteFiles(files: List<DocumentFile>)
     suspend fun deleteAllFiles()
     fun getOutputFile(extension: String, prefix: String = ""): DocumentFile?
-    fun getUniqueOutputFile(extension: String, prefix: String = "", timestampMs: Long? = null): DocumentFile?
+    fun getUniqueOutputFile(
+        extension: String,
+        prefix: String = "",
+        timestampMs: Long? = null,
+        suffix: String = ""
+    ): DocumentFile?
     fun getOutputDir(): DocumentFile
     fun getOutputDirs(): List<DocumentFile>
 }
@@ -113,13 +118,20 @@ class FileRepositoryImpl(val context: Context) : FileRepository {
      * until the generated name is free. Used when moving a finished recording into the
      * output directory without clobbering a previous (possibly interrupted) write.
      */
-    override fun getUniqueOutputFile(extension: String, prefix: String, timestampMs: Long?): DocumentFile? {
+    override fun getUniqueOutputFile(
+        extension: String,
+        prefix: String,
+        timestampMs: Long?,
+        suffix: String
+    ): DocumentFile? {
         val outputDir = getOutputDir()
         if (!outputDir.exists() || !outputDir.canWrite()) return null
         var attempt = 0
         while (attempt < 10) {
-            val suffix = if (attempt == 0) "" else "${System.currentTimeMillis()}_"
-            val name = buildFileName(extension, "$prefix$suffix", timestampMs)
+            // The collision fallback keeps the "never reuse a name" guarantee; the caller's
+            // [suffix] marks rolled-over segments of the same recording (e.g. `_2`).
+            val dedupe = if (attempt == 0) "" else "${System.currentTimeMillis()}_"
+            val name = buildFileName(extension, "$prefix$dedupe", timestampMs, suffix)
             if (outputDir.findFile(name) == null) {
                 return outputDir.createFile("audio/*", name)
             }
@@ -128,7 +140,12 @@ class FileRepositoryImpl(val context: Context) : FileRepository {
         return null
     }
 
-    private fun buildFileName(extension: String, prefix: String, timestampMs: Long? = null): String {
+    private fun buildFileName(
+        extension: String,
+        prefix: String,
+        timestampMs: Long? = null,
+        suffix: String = ""
+    ): String {
         // A recording finished later must still be named after the moment it started.
         val time = Calendar.getInstance().apply {
             if (timestampMs != null) timeInMillis = timestampMs
@@ -146,7 +163,7 @@ class FileRepositoryImpl(val context: Context) : FileRepository {
             .replace("%m", time.time.toString())
             .replace("%s", time.time.div(1000).toString())
 
-        return "$prefix$fileName.$extension"
+        return "$prefix$fileName$suffix.$extension"
     }
 
     override fun getOutputDir(): DocumentFile = getOutputDirs().last()
