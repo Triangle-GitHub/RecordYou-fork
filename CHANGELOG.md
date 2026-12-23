@@ -3,6 +3,41 @@
 All notable changes to this fork are documented here. Versions before 9.0 come from the
 upstream [Record You](https://github.com/you-apps/RecordYou) project (last upstream release: 8.0).
 
+## 9.1.0 — segment publishing that never masquerades as a lost recording (versionCode 22)
+
+### Fixed
+- **A finished rolled-over segment is no longer reported as an "unfinished recording".**
+  Recordings are now tracked as segments: the active segment stays
+  `pending_<session>_<index>.wav`, and once sealed it is renamed to
+  `ready_<session>_<index>.wav` and handed to the publisher. The recovery banner only lists
+  genuine `pending_*` crash leftovers, so a 4 GiB rollover (4095.0 MB) no longer appears
+  mid-recording as a mysterious unsaved file.
+- **No duplicate multi-GB publishes or accidental deletion.** All publishing goes through a
+  single per-segment queue (single-flight + serial) and finished/failed segments have no
+  Save/Delete button; deleting a crash leftover asks for confirmation first.
+- **Segment naming fixed for the final segment.** Rolled-over and final segments now use the
+  session start with `_2`, `_3`, … suffixes instead of colliding with the first segment and
+  picking up a millisecond prefix.
+- **Partial SAF copies can no longer be repaired into a valid-looking truncated file.** Copies
+  write to a hidden `.part` target, checkpoint progress and only become visible after
+  `inspect`/`seal` verification.
+
+### Changed
+- **Crash-safe resume.** Segment state (recording / ready / publishing / failed, plus copy
+  checkpoints) is persisted in a lightweight registry; on startup the app resumes interrupted
+  publishes and adopts unregistered ready segments automatically.
+- **Resumable SAF copies.** Large copies to a user-picked folder resume from the last checkpoint
+  (16 MiB checkpoints) instead of starting over, and are retried once automatically. A second
+  failure keeps the source + checkpoint and shows a lightweight status banner with Retry (and the
+  reason).
+- **Lightweight segment status UI** during recording/stop: saving segment + progress, saved, or
+  failed + Retry; the recovery banner delete action now requires confirmation.
+- Legacy `pending_<millis>.wav` crash leftovers remain recoverable.
+
+### Tests
+- New JVM unit tests (`SegmentModelTest`) cover segment naming, legacy compatibility, registry
+  persistence and state transitions; `WavContainerTest` stays green.
+
 ## 9.0.1 — WAV containers that can prove their own length (versionCode 21)
 
 ### Fixed

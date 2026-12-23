@@ -1,0 +1,4 @@
+• Long recordings save quietly: finished segments are no longer shown as “unfinished recording (4095 MB)” while they publish
+• One serial publish queue: no duplicate 4 GB copies; finished/failed segments have no delete button, crash-leftover deletion asks to confirm
+• SAF copies resume from a 16 MiB checkpoint after a crash and are retried once; failures keep the source and offer Retry
+• Final segment naming fixed (_2, _3, …); legacy crash leftovers remain recoverable
