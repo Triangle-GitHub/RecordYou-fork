@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -40,6 +41,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -65,6 +67,7 @@ import com.bnyro.recorder.ui.Destination
 import com.bnyro.recorder.ui.common.ClickableIcon
 import com.bnyro.recorder.ui.models.RecorderModel
 import com.bnyro.recorder.util.Preferences
+import com.bnyro.recorder.util.SegmentState
 import com.bnyro.recorder.util.WavFinalizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -82,6 +85,7 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
     val view = LocalView.current
     val context = LocalContext.current
+    var showDiscardDialog by remember { mutableStateOf(false) }
 
     // Core recording must be usable on the first frame: everything else (pending
     // scan, WAV self-heal) runs in the background and only surfaces through banners.
@@ -181,9 +185,109 @@ fun HomeScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
+            // Lightweight segment publish status: in-progress / failed with explicit retry.
+            // Finished segments waiting to be published never appear in the recovery prompt.
+            val activeSegments = recorderModel.segmentTasks.filter {
+                it.state == SegmentState.READY || it.state == SegmentState.PUBLISHING
+            }
+            val failedSegments = recorderModel.segmentTasks.filter { it.state == SegmentState.FAILED }
+            if (activeSegments.isNotEmpty() || failedSegments.isNotEmpty()) {
+                val hasFailed = failedSegments.isNotEmpty()
+                val container = if (hasFailed) {
+                    MaterialTheme.colorScheme.errorContainer
+                } else {
+                    MaterialTheme.colorScheme.secondaryContainer
+                }
+                val content = if (hasFailed) {
+                    MaterialTheme.colorScheme.onErrorContainer
+                } else {
+                    MaterialTheme.colorScheme.onSecondaryContainer
+                }
+                Surface(
+                    color = container,
+                    contentColor = content,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (hasFailed) {
+                            Icon(
+                                imageVector = Icons.Default.Error,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        val text = if (hasFailed) {
+                            val first = failedSegments.first()
+                            if (failedSegments.size == 1) {
+                                val detail = first.error
+                                if (detail.isNullOrBlank()) {
+                                    stringResource(R.string.segment_save_failed_single, first.index)
+                                } else {
+                                    stringResource(R.string.segment_save_failed_detail, first.index, detail)
+                                }
+                            } else {
+                                stringResource(R.string.segment_save_failed_many, failedSegments.size)
+                            }
+                        } else {
+                            val first = activeSegments.first()
+                            if (activeSegments.size > 1) {
+                                stringResource(R.string.segment_saving_many, activeSegments.size)
+                            } else {
+                                val mb = String.format("%.1f MB", first.sourceBytes / 1024.0 / 1024.0)
+                                val percent = if (first.state == SegmentState.PUBLISHING &&
+                                    first.sourceBytes > 0 && first.copiedBytes > 0
+                                ) {
+                                    ((first.copiedBytes * 100) / first.sourceBytes)
+                                        .toInt()
+                                        .coerceIn(0, 100)
+                                } else {
+                                    null
+                                }
+                                if (percent != null) {
+                                    stringResource(R.string.segment_saving_progress, first.index, mb, percent)
+                                } else {
+                                    stringResource(R.string.segment_saving_single, first.index, mb)
+                                }
+                            }
+                        }
+                        Text(
+                            text = text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (hasFailed) {
+                            TextButton(onClick = {
+                                recorderModel.retryFailedSegments(context)
+                            }) {
+                                Text(stringResource(R.string.retry))
+                            }
+                        }
+                    }
+                }
+            }
+
             // Saving / saved / failed banner - dismisses itself after a moment.
             val saveFeedback = recorderModel.saveDone
-            AnimatedVisibility(visible = recorderModel.isSaving || saveFeedback != null) {
+            AnimatedVisibility(
+                visible = (recorderModel.isSaving || saveFeedback != null) &&
+                    recorderModel.segmentTasks.isEmpty()
+            ) {
                 val ok = saveFeedback?.ok ?: true
                 val container = if (ok) {
                     MaterialTheme.colorScheme.secondaryContainer
@@ -284,7 +388,7 @@ fun HomeScreen(
                             Text(stringResource(R.string.save))
                         }
                         IconButton(onClick = {
-                            recorderModel.discardPendingRecordings(context)
+                            showDiscardDialog = true
                         }) {
                             Icon(
                                 Icons.Default.Delete,
@@ -303,6 +407,37 @@ fun HomeScreen(
                         }
                     }
                 }
+            }
+
+            if (showDiscardDialog) {
+                AlertDialog(
+                    onDismissRequest = { showDiscardDialog = false },
+                    title = { Text(stringResource(R.string.discard_pending_title)) },
+                    text = {
+                        val count = recorderModel.pendingRecordings.size
+                        val totalMb = recorderModel.pendingRecordings.sumOf { it.sizeMb }
+                        Text(
+                            stringResource(
+                                R.string.discard_pending_message,
+                                count,
+                                String.format("%.1f MB", totalMb)
+                            )
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            showDiscardDialog = false
+                            recorderModel.discardPendingRecordings(context)
+                        }) {
+                            Text(stringResource(R.string.delete))
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showDiscardDialog = false }) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                    }
+                )
             }
 
             HorizontalPager(

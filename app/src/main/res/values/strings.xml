@@ -107,4 +107,13 @@
     <string name="auto_back_on_record_start">Go to desktop after recording starts</string>
     <string name="auto_back_on_record_start_desc">Moves the app to the background as soon as a recording starts.</string>
     <string name="unfinished_recordings_banner">%1$d unfinished recording(s) (%2$s)</string>
+    <string name="segment_saving_single">Saving segment %1$d (%2$s)…</string>
+    <string name="segment_saving_progress">Saving segment %1$d (%2$s, %3$d%%)…</string>
+    <string name="segment_saving_many">Saving %1$d segments…</string>
+    <string name="segment_save_failed_single">Saving segment %1$d failed</string>
+    <string name="segment_save_failed_detail">Saving segment %1$d failed: %2$s</string>
+    <string name="segment_save_failed_many">%1$d segments failed to save</string>
+    <string name="retry">Retry</string>
+    <string name="discard_pending_title">Delete unfinished recordings?</string>
+    <string name="discard_pending_message">%1$d unfinished recording(s) (%2$s) will be permanently deleted.</string>
 </resources>

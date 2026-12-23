@@ -25,6 +25,17 @@ interface FileRepository {
         timestampMs: Long? = null,
         suffix: String = ""
     ): DocumentFile?
+
+    /**
+     * Picks a unique output file name without creating the document yet, so a copy can be
+     * written under a hidden temp name and promoted to this final name only after verification.
+     */
+    fun getUniqueOutputName(
+        extension: String,
+        prefix: String = "",
+        timestampMs: Long? = null,
+        suffix: String = ""
+    ): String?
     fun getOutputDir(): DocumentFile
     fun getOutputDirs(): List<DocumentFile>
 }
@@ -126,15 +137,25 @@ class FileRepositoryImpl(val context: Context) : FileRepository {
     ): DocumentFile? {
         val outputDir = getOutputDir()
         if (!outputDir.exists() || !outputDir.canWrite()) return null
+        val name = getUniqueOutputName(extension, prefix, timestampMs, suffix) ?: return null
+        return outputDir.createFile("audio/*", name)
+    }
+
+    override fun getUniqueOutputName(
+        extension: String,
+        prefix: String,
+        timestampMs: Long?,
+        suffix: String
+    ): String? {
+        val outputDir = getOutputDir()
+        if (!outputDir.exists() || !outputDir.canWrite()) return null
         var attempt = 0
         while (attempt < 10) {
             // The collision fallback keeps the "never reuse a name" guarantee; the caller's
             // [suffix] marks rolled-over segments of the same recording (e.g. `_2`).
             val dedupe = if (attempt == 0) "" else "${System.currentTimeMillis()}_"
             val name = buildFileName(extension, "$prefix$dedupe", timestampMs, suffix)
-            if (outputDir.findFile(name) == null) {
-                return outputDir.createFile("audio/*", name)
-            }
+            if (outputDir.findFile(name) == null) return name
             attempt++
         }
         return null

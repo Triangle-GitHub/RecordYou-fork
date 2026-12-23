@@ -34,10 +34,10 @@ import com.bnyro.recorder.services.RecorderService
 import com.bnyro.recorder.services.ScreenRecorderService
 import com.bnyro.recorder.util.PermissionHelper
 import com.bnyro.recorder.util.Preferences
+import com.bnyro.recorder.util.SegmentPublisher
+import com.bnyro.recorder.util.SegmentRecord
+import com.bnyro.recorder.util.SegmentState
 import com.bnyro.recorder.util.WavFinalizer
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 
 /** Outcome of a background save, shown briefly in the UI banner. */
@@ -50,6 +50,9 @@ class RecorderModel : ViewModel() {
     var saveDone: SaveOutcome? by mutableStateOf(null)
     var pendingBannerDismissed by mutableStateOf(false)
     var pendingRecordings by mutableStateOf<List<WavFinalizer.PendingRecording>>(emptyList())
+    var segmentTasks by mutableStateOf<List<SegmentRecord>>(emptyList())
+    private var observedPublisher: SegmentPublisher? = null
+    private var segmentListener: ((List<SegmentRecord>) -> Unit)? = null
     var recordedTime by mutableStateOf<Long?>(null)
     val recordedAmplitudes = mutableStateListOf<Int>()
     private var activityResult: ActivityResult? = null
@@ -207,48 +210,106 @@ class RecorderModel : ViewModel() {
         recordedAmplitudes.clear()
     }
 
-    /** Scans for recordings interrupted by a crash / interrupted save. */
+    /**
+     * Scans for recordings interrupted by a crash / interrupted save. Only genuine crash
+     * leftovers (`pending_*` files that are not the active recording and not owned by a known
+     * finished segment) are offered; finished segments waiting for publication never appear here.
+     */
     fun checkPendingRecordings(context: Context) {
+        observeSegments(context)
+        val appContext = context.applicationContext as App
+        val excludePaths = mutableSetOf<String>()
         // Never offer the recording that is currently running for recovery:
         // its pending file is written continuously and looks "old" between flushes.
-        val excludePath = if (isAnyRecorderRunning(context)) {
-            Preferences.prefs.getString(Preferences.activePendingRecordKey, null)
-        } else {
-            null
+        if (isAnyRecorderRunning(context)) {
+            Preferences.prefs.getString(Preferences.activePendingRecordKey, null)?.let {
+                excludePaths += it
+            }
         }
-        pendingRecordings = WavFinalizer.findPending(context, excludePath)
+        // Files owned by known finished/failed segments belong to the publish pipeline, not to
+        // the crash-recovery prompt (a recovered save can still carry its original pending_ name).
+        appContext.segmentRegistry.snapshot()
+            .filter { it.state != SegmentState.RECORDING }
+            .forEach { excludePaths += it.sourcePath }
+        pendingRecordings = WavFinalizer.findPending(appContext, excludePaths)
+    }
+
+    private fun observeSegments(context: Context) {
+        val publisher = (context.applicationContext as App).segmentPublisher
+        if (observedPublisher !== publisher) {
+            observedPublisher?.let { pub -> segmentListener?.let { pub.removeListener(it) } }
+            val listener: (List<SegmentRecord>) -> Unit = { records ->
+                val next = records.filter {
+                    it.state == SegmentState.READY ||
+                        it.state == SegmentState.PUBLISHING ||
+                        it.state == SegmentState.FAILED
+                }
+                val activeBefore = segmentTasks
+                    .filter { it.state == SegmentState.READY || it.state == SegmentState.PUBLISHING }
+                    .map { it.id }
+                    .toSet()
+                val activeNow = next
+                    .filter { it.state == SegmentState.READY || it.state == SegmentState.PUBLISHING }
+                    .map { it.id }
+                    .toSet()
+                val failedNow = next.filter { it.state == SegmentState.FAILED }.map { it.id }.toSet()
+                val newlyFailed = activeBefore.any { it in failedNow }
+                val newlyCompleted = activeBefore.any { it !in activeNow && it !in failedNow }
+                segmentTasks = next
+                // Lightweight "saved" feedback when a segment finishes outside a stop-save flow.
+                if (!isSaving && newlyCompleted && !newlyFailed) {
+                    markSaveDone(ok = true, name = null)
+                }
+            }
+            observedPublisher = publisher
+            segmentListener = listener
+            publisher.addListener(listener)
+        } else {
+            segmentTasks = publisher.snapshot().filter {
+                it.state == SegmentState.READY ||
+                    it.state == SegmentState.PUBLISHING ||
+                    it.state == SegmentState.FAILED
+            }
+        }
+    }
+
+    override fun onCleared() {
+        observedPublisher?.let { pub -> segmentListener?.let { pub.removeListener(it) } }
+        observedPublisher = null
+        segmentListener = null
+        super.onCleared()
     }
 
     /**
-     * Moves the interrupted recordings into the output directory.
-     *
-     * [WavFinalizer.publish] seals each container from its own byte length first: a recovered
-     * recording only carries the header of the last periodic seal, so publishing it as-is
-     * would hide up to `CHUNKS_PER_PATCH` buffers (~2.6 s) of audio from strict readers.
+     * Hands interrupted recordings (`pending_*` crash leftovers) to the single publish queue.
+     * The source is sealed from its own byte length by the publisher before anything is moved.
      */
     fun savePendingRecordings(context: Context) {
         val pending = pendingRecordings.toList()
-        val appContext = context.applicationContext
-        (appContext as App).appScope.launch {
-            isSaving = true
-            var saved = 0
-            withContext(Dispatchers.IO) {
-                pending.forEach {
-                    val result = runCatching {
-                        WavFinalizer.publish(appContext, it.file, recovered = true)
-                    }.getOrNull()
-                    if (result?.ok == true) saved++
-                }
-            }
-            pendingRecordings = emptyList()
-            isSaving = false
-            markSaveDone(ok = saved > 0, name = null)
-        }
+        if (pending.isEmpty()) return
+        observeSegments(context)
+        val publisher = (context.applicationContext as App).segmentPublisher
+        pending.forEach { publisher.publishRecovered(it.file) }
+        pendingRecordings = emptyList()
     }
-    /** Deletes the interrupted recordings. */
+
+    /** Retries every failed segment; keeps its checkpoint / source file. */
+    fun retryFailedSegments(context: Context) {
+        observeSegments(context)
+        val publisher = (context.applicationContext as App).segmentPublisher
+        segmentTasks.filter { it.state == SegmentState.FAILED }.forEach { publisher.retry(it.id) }
+    }
+
+    /** Deletes the interrupted recordings (caller must confirm with the user first). */
     fun discardPendingRecordings(context: Context) {
         val count = pendingRecordings.size
-        pendingRecordings.forEach { WavFinalizer.discardPending(it.file) }
+        val app = context.applicationContext as App
+        pendingRecordings.forEach { pending ->
+            WavFinalizer.discardPending(pending.file)
+            app.segmentRegistry.snapshot()
+                .filter { it.sourcePath == pending.file.absolutePath && it.state == SegmentState.RECORDING }
+                .forEach { app.segmentRegistry.remove(it.id) }
+        }
         pendingRecordings = emptyList()
         Toast.makeText(
             context,
@@ -316,6 +377,7 @@ class RecorderModel : ViewModel() {
      */
     fun onAppResumed(context: Context) {
         if (recorderService == null) attachToRunningRecorder(context)
+        runCatching { observeSegments(context) }
         val service = recorderService ?: return
         val actual = service.recorderState
         Log.d(tag, "onAppResumed: bound service state=$actual")

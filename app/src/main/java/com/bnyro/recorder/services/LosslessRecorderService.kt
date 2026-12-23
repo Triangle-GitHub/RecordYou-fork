@@ -13,7 +13,10 @@ import com.bnyro.recorder.R
 import com.bnyro.recorder.enums.RecorderState
 import com.bnyro.recorder.util.PcmConverter
 import com.bnyro.recorder.util.Preferences
+import com.bnyro.recorder.util.SegmentNaming
 import com.bnyro.recorder.util.SegmentPolicy
+import com.bnyro.recorder.util.SegmentRecord
+import com.bnyro.recorder.util.SegmentState
 import com.bnyro.recorder.util.WavFinalizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -34,13 +37,11 @@ import kotlin.concurrent.thread
  * fields are re-sealed from the file's own byte length, so even an interrupted recording stays
  * a recognizable, playable file that can simply be moved to the output directory later.
  *
- * Two invariants keep that promise honest (see the 2026-09 "WAV tail" defect report):
- *  - the header is *only* sealed from the file length, and the writer thread performs the final
- *    seal before it exits. A header written from a counter that lags the bytes on disk (or from
- *    `available()` while the writer still runs) is exactly how a container ends up declaring
- *    less audio than it holds;
- *  - a recording that outgrows what the 32-bit WAV length fields can express rolls over into a
- *    new file ([SegmentPolicy]) instead of silently wrapping around.
+ * Segments are identified by the recording start (`sessionStart`) plus a 1-based index. The
+ * active segment is `pending_...`; once sealed and closed it is renamed to `ready_...` and
+ * handed to [com.bnyro.recorder.util.SegmentPublisher], which is the only component publishing
+ * finished segments into the output folder (single-flight, crash-resumable, retried once
+ * automatically).
  */
 @RequiresApi(Build.VERSION_CODES.M)
 class LosslessRecorderService : RecorderService() {
@@ -59,12 +60,18 @@ class LosslessRecorderService : RecorderService() {
     private var pendingFile: File? = null
     private var currentMaxAmplitude: Int? = null
 
-    /** Start of the whole recording, so every rolled-over segment is named after it. */
-    private var recordingStartMs = 0L
+    /** Start of the whole recording, shared by every segment name in this session. */
+    private var sessionStart = 0L
+
+    /** 1-based index of the segment currently being recorded. */
+    private var segmentIndex = 1
 
     /** Released by the writer thread as its last act, whatever the outcome was. */
     private var writerDone = CountDownLatch(1)
     private var writerStarted = false
+
+    private val registry get() = (application as App).segmentRegistry
+    private val publisher get() = (application as App).segmentPublisher
 
     private val pcmConverter = PcmConverter(
         SAMPLING_RATE.toLong(),
@@ -81,13 +88,14 @@ class LosslessRecorderService : RecorderService() {
     @SuppressLint("MissingPermission")
     override fun start() {
         // The framework can hand the same instance to a new recording (start → stop → start),
-        // so every run gets its own bookkeeping: a latch left at zero by the previous run
-        // would let the save publish before the writer had sealed its file.
+        // so every run gets its own bookkeeping.
         val done = CountDownLatch(1)
         writerDone = done
         writerStarted = false
         finalizeStarted = false
         patchRequested.set(false)
+        segmentIndex = 1
+        sessionStart = System.currentTimeMillis()
 
         super.start()
 
@@ -107,19 +115,27 @@ class LosslessRecorderService : RecorderService() {
             )
         }
 
-        val pending = WavFinalizer.createPendingFile(this)
+        val pending = WavFinalizer.createPendingFile(this, sessionStart, segmentIndex)
         pendingFile = pending
-        recordingStartMs = WavFinalizer.startedAt(pending) ?: System.currentTimeMillis()
-        // Remember which pending file belongs to the running recording so the recovery
-        // scan never mistakes it for an interrupted one.
-        Preferences.edit { putString(Preferences.activePendingRecordKey, pending.absolutePath) }
         try {
             writePlaceholder(pending)
         } catch (e: IOException) {
             Log.e(TAG, "Failed to create pending recording", e)
+            registry.remove(SegmentNaming.id(sessionStart, segmentIndex))
             onDestroy()
             return
         }
+        registry.put(
+            SegmentRecord(
+                sessionStart = sessionStart,
+                index = segmentIndex,
+                sourcePath = pending.absolutePath,
+                state = SegmentState.RECORDING
+            )
+        )
+        // Remember which pending file belongs to the running recording so the recovery
+        // scan never mistakes it for an interrupted one.
+        Preferences.edit { putString(Preferences.activePendingRecordKey, pending.absolutePath) }
 
         audioRecorder?.startRecording()
 
@@ -142,7 +158,6 @@ class LosslessRecorderService : RecorderService() {
         val data = ByteArray(BUFFER_SIZE_IN_BYTES / 2)
         var chunksSincePatch = 0
         var segmentBytes = 0L
-        var segmentIndex = 1
         try {
             // Append: the placeholder header was already written in start().
             var segment = pendingFile ?: run {
@@ -172,7 +187,7 @@ class LosslessRecorderService : RecorderService() {
                 }
                 if (SegmentPolicy.shouldRollOver(segmentBytes)) {
                     // 32-bit WAV fields cannot declare more than ~4 GiB of PCM: finish this
-                    // segment and keep recording into a fresh file instead of wrapping.
+                    // segment, hand it to the publisher and keep recording into a fresh file.
                     out.flush()
                     out.close()
                     Log.i(
@@ -180,14 +195,22 @@ class LosslessRecorderService : RecorderService() {
                         "Segment $segmentIndex reached the single-file limit " +
                             "(${PcmConverter.sealFromSize(segment)?.describe()})"
                     )
-                    handOverSegment(segment, segmentIndex)
+                    finishSegment(segment, segmentIndex)
                     segmentIndex++
-                    val fresh = WavFinalizer.createPendingFile(this)
+                    val fresh = WavFinalizer.createPendingFile(this, sessionStart, segmentIndex)
                     pendingFile = fresh
+                    writePlaceholder(fresh)
+                    registry.put(
+                        SegmentRecord(
+                            sessionStart = sessionStart,
+                            index = segmentIndex,
+                            sourcePath = fresh.absolutePath,
+                            state = SegmentState.RECORDING
+                        )
+                    )
                     Preferences.edit {
                         putString(Preferences.activePendingRecordKey, fresh.absolutePath)
                     }
-                    writePlaceholder(fresh)
                     segment = fresh
                     out = openSegmentStream(fresh)
                     segmentBytes = 0L
@@ -208,29 +231,19 @@ class LosslessRecorderService : RecorderService() {
     }
 
     /**
-     * Publishing a finished segment must not block the recorder (a SAF copy of a multi-GB
-     * segment would stall `AudioRecord` and drop audio), so it happens on the app scope. If the
-     * process dies during the hand-over the segment is still a sealed `pending_*.wav` in tmp
-     * and the recovery scan offers it like any other interrupted recording.
+     * A closed + sealed segment becomes `ready_<sessionStart>_<index>.wav` (same directory
+     * rename) and is handed to the single publish queue. Renaming first means a crash can never
+     * leave a completed segment looking like an interrupted `pending_` recording.
      */
-    private fun handOverSegment(finished: File, index: Int) {
-        val context = applicationContext
-        val suffix = SegmentPolicy.suffixFor(index)
-        val startMs = recordingStartMs
-        (application as App).appScope.launch {
-            val result = runCatching {
-                WavFinalizer.publish(
-                    context,
-                    finished,
-                    recovered = false,
-                    suffix = suffix,
-                    timestampMs = startMs
-                )
-            }.getOrNull()
-            if (result?.ok != true) {
-                Log.e(TAG, "Failed to publish segment $index (${finished.name})")
-            }
+    private fun finishSegment(segment: File, index: Int) {
+        val ready = File(segment.parentFile, SegmentNaming.readyName(sessionStart, index))
+        val source = if (segment.renameTo(ready)) {
+            ready
+        } else {
+            Log.w(TAG, "Could not rename ${segment.name} to ${ready.name}; publishing in place")
+            segment
         }
+        publisher.markReady(source, sessionStart, index)
     }
 
     /** Peak amplitude over the first [length] bytes, without allocating per chunk. */
@@ -277,39 +290,48 @@ class LosslessRecorderService : RecorderService() {
         audioRecorder = null
         val recordingThread = recorderThread
         recorderThread = null
-        val pending = pendingFile
+        val session = sessionStart
 
         (application as App).appScope.launch {
+            var saveName: String? = null
             withContext(Dispatchers.IO) {
                 // The writer seals the container when it finishes; wait for it so a header that
                 // lags the bytes on disk can never reach the library. Bounded: if the writer is
-                // wedged we leave the file in tmp for the recovery scan (which seals it again on
-                // its own) instead of publishing a container we cannot vouch for.
+                // wedged we leave the file in tmp for the recovery scan instead of publishing a
+                // container we cannot vouch for.
                 val finished = !writerStarted ||
                     writerDone.await(WRITER_DONE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 if (finished) {
                     recordingThread?.let { runCatching { it.join(100) } }
+                    // Read after the writer stopped: a rollover might have just moved the
+                    // session to the next segment.
+                    val pending = pendingFile
+                    val finalIndex = segmentIndex
                     if (pending != null && pending.exists() && pending.length() > PcmConverter.HEADER_SIZE) {
-                        outputFile = WavFinalizer.publish(
-                            this@LosslessRecorderService,
-                            pending,
-                            timestampMs = recordingStartMs
-                        ).published
+                        finishSegment(pending, finalIndex)
+                        // Keep the foreground service alive until every segment of this session
+                        // has been published (or failed after its automatic retry).
+                        publisher.awaitSession(session)
+                        val failed = publisher.hasFailed(session)
+                        val last = publisher.lastPublishedName(session, finalIndex)
+                        if (!failed) saveName = last
                     } else {
-                        runCatching { pending?.delete() }
+                        pending?.let { runCatching { it.delete() } }
+                        if (session > 0) registry.remove(SegmentNaming.id(session, finalIndex))
                     }
+                    pendingFile = null
                 } else {
                     Log.e(
                         TAG,
                         "Writer still busy after ${WRITER_DONE_TIMEOUT_MS}ms - leaving " +
-                            "${pending?.name} for the recovery scan"
+                            "${pendingFile?.name} for the recovery scan"
                     )
                 }
             }
             // The recording is no longer pending, whatever the outcome was.
             Preferences.edit { remove(Preferences.activePendingRecordKey) }
             withContext(Dispatchers.Main) {
-                onSaveStateChanged(false, outputFile?.name)
+                onSaveStateChanged(false, saveName)
             }
             cleanupAndStop()
         }
@@ -324,12 +346,10 @@ class LosslessRecorderService : RecorderService() {
         private const val CHANNEL_IN = AudioFormat.CHANNEL_IN_STEREO
         private const val FORMAT = AudioFormat.ENCODING_PCM_16BIT
         private const val COPY_BUFFER_SIZE = 256 * 1024
+        private const val WRITER_DONE_TIMEOUT_MS = 5_000L
 
         /** Patch the WAV header roughly every 5 seconds of audio (at 44.1kHz stereo). */
         private const val CHUNKS_PER_PATCH = 64
-
-        /** How long the save waits for the writer to seal and close its file. */
-        private const val WRITER_DONE_TIMEOUT_MS = 5_000L
 
         private val BUFFER_SIZE_IN_BYTES = 2 * AudioRecord.getMinBufferSize(
             SAMPLING_RATE,
