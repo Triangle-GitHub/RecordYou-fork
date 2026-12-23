@@ -24,8 +24,8 @@ android {
         applicationId = "com.recordyou.pro"
         minSdk = 21
         targetSdk = 34
-        versionCode = 21
-        versionName = "9.0.1"
+        versionCode = 22
+        versionName = "9.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
